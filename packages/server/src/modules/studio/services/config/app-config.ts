@@ -51,6 +51,14 @@ export interface AppConfig {
   // Network entry used by Studio's cloud App Relay connection.
   appRelayRoute?: 'official' | 'cloudflare'
 
+  // Device interconnection entry advertised to the App: the local network
+  // address, or an operator-provided DDNS host/port reachable from outside.
+  appAccessRoute?: 'lan' | 'ddns'
+  appAccessDdnsHost?: string
+  appAccessDdnsPort?: number
+  // Scheme advertised for the DDNS entry; LAN keeps whatever the request used.
+  appAccessDdnsScheme?: 'http' | 'https'
+
   // Whether GitHub Copilot has been explicitly added by the user in web-ui.
   // Default false: even when COPILOT_GITHUB_TOKEN / gh-cli / apps.json can
   // resolve a token, the Copilot provider is hidden until the user opts in

@@ -9,6 +9,7 @@ import {
 } from '../services/app-relay/app-connections'
 import { config } from '../public/config'
 import { getLanBackendUrlForRequest } from '../services/network/lan-discovery'
+import { resolveAppAccessUrl } from '../services/app-relay/access-route'
 import { getAppRelayClient } from '../services/app-relay/client'
 import {
   APP_RELAY_CONNECTION_ID,
@@ -226,7 +227,10 @@ export async function createAppAuthorizationCodeController(ctx: Context) {
     type: APP_CONNECTION_QR_TYPE,
     version: APP_CONNECTION_QR_VERSION,
     connection_type: 'lan' as const,
-    backend_url: getLanBackendUrlForRequest(remoteAddress, requestOrigin, config.port),
+    backend_url: await resolveAppAccessUrl(
+      getLanBackendUrlForRequest(remoteAddress, requestOrigin, config.port),
+      requestOrigin,
+    ),
     machine_id: await getDeviceId(),
     authorization_code: authorizationCode,
     expires_at: record.expires_at,

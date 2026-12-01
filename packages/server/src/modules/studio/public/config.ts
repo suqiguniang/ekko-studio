@@ -76,8 +76,24 @@ export function getLanAdvertiseUrl(env: Record<string, string | undefined> = pro
 }
 
 export function isAppEntitlementRequired(env: Record<string, string | undefined> = process.env): boolean {
+  // LAN pairing is direct by default: the phone proves itself with the one-time
+  // QR authorization code issued by this Studio, not with a cloud entitlement.
+  // Opt back into the cloud entitlement gate with HERMES_APP_ENTITLEMENT_REQUIRED=1.
   const value = String(env.HERMES_APP_ENTITLEMENT_REQUIRED || '').trim().toLowerCase()
-  return !['0', 'false', 'no', 'off'].includes(value)
+  return ['1', 'true', 'yes', 'on'].includes(value)
+}
+
+/**
+ * Open LAN pairing lets any device on the same network pair with this Studio
+ * using only the Studio address (no QR code, no cloud account). QR pairing
+ * keeps working either way.
+ */
+export function isAppLanOpenPairing(env: Record<string, string | undefined> = process.env): boolean {
+  // Pairing a phone now proves the operator's Studio account: the App sends the
+  // hermes-web-ui username/password to /api/auth/app-login. Open pairing (no
+  // credentials, only the Studio address) is opt-in for closed LANs.
+  const value = String(env.HERMES_APP_LAN_OPEN_PAIRING || '').trim().toLowerCase()
+  return ['1', 'true', 'yes', 'on'].includes(value)
 }
 
 const appHome = getWebUiHome()
@@ -87,6 +103,7 @@ const remoteRelay = {
 const appRelay = {
   url: process.env.HERMES_APP_RELAY_URL?.trim() || 'https://api.ekkostudio.xyz',
   entitlementRequired: isAppEntitlementRequired(),
+  lanOpenPairing: isAppLanOpenPairing(),
 }
 
 export const config = {

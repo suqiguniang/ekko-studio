@@ -227,7 +227,12 @@ export class LocalAppRelayServer {
         }
         const declaredDeviceCode = normalizeIdentifier(auth.deviceCode || auth.device_code)
         const declaredCloudUserId = normalizePositiveInteger(auth.cloudUserId || auth.cloud_user_id)
-        const entitlementInspection = entitlementToken ? this.inspectEntitlementToken(entitlementToken) : null
+        // LAN direct mode: the device token from the local pairing handshake is
+        // the whole credential. A cloud entitlement is only inspected when this
+        // Studio is explicitly configured to require one.
+        const entitlementInspection = this.entitlementRequired && entitlementToken
+          ? this.inspectEntitlementToken(entitlementToken)
+          : null
         const entitlement = entitlementInspection?.status === 'valid' ? entitlementInspection.claims : null
         if (entitlementInspection?.status === 'expired' && entitlementInspection.claims) {
           this.recordEntitlementFailure(
@@ -244,7 +249,7 @@ export class LocalAppRelayServer {
           })
           return
         }
-        if (entitlementToken && !entitlement) {
+        if (this.entitlementRequired && entitlementToken && !entitlement) {
           this.recordEntitlementFailure('app_entitlement_invalid', declaredDeviceCode, declaredCloudUserId, '')
           rejectSocket('app_entitlement_invalid', {
             stage: 'entitlement',

@@ -8,6 +8,7 @@ import {
   countUsers,
   createUser,
   deleteUser,
+  findFirstUser,
   findUserById,
   findUserByUsername,
   getUserAvatar,
@@ -275,7 +276,11 @@ export async function appLogin(ctx: Context) {
   const password = rawPassword.length <= 256 ? rawPassword : ''
   const requestedCloudUserId = Number(body?.cloud_user_id ?? body?.cloudUserId)
   const passwordCredentialsProvided = Boolean(username && password)
-  if (!deviceCode || !deviceName || (!authorizationCode && !passwordCredentialsProvided)) {
+  const connectionType = appConnectionType(ctx)
+  // Direct LAN pairing: a device on the same network may pair with only the
+  // Studio address. No relay, no cloud account, no entitlement.
+  const lanOpenPairing = connectionType === 'lan' && config.appRelay.lanOpenPairing
+  if (!deviceCode || !deviceName || (!authorizationCode && !passwordCredentialsProvided && !lanOpenPairing)) {
     ctx.status = 400
     ctx.body = {
       error: 'device_code and device_name are required together with authorization_code or username and password',
@@ -304,11 +309,19 @@ export async function appLogin(ctx: Context) {
       ctx.body = { error: 'Invalid App authorization code' }
       return
     }
-  } else {
+  } else if (passwordCredentialsProvided) {
     const authentication = await authenticatePasswordUser(ctx, username, password)
     if (!authentication.ok) return
     user = authentication.user
     authenticatedPasswordIp = authentication.ip
+  } else {
+    // LAN open pairing binds the phone to this Studio's local owner account.
+    user = findFirstUser()
+    if (!user) {
+      ctx.status = 409
+      ctx.body = { error: 'local_account_required' }
+      return
+    }
   }
 
   if (!user || user.status !== 'active') {
@@ -316,7 +329,6 @@ export async function appLogin(ctx: Context) {
     ctx.body = { error: 'The authorizing user is disabled or does not exist' }
     return
   }
-  const connectionType = appConnectionType(ctx)
   const cloudUserId = connectionType === 'cloud' && Number.isSafeInteger(requestedCloudUserId) && requestedCloudUserId > 0
     ? requestedCloudUserId
     : 0

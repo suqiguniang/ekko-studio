@@ -2,28 +2,28 @@
 import { deploymentUrl } from '@/utils/deployment-url'
 import { usePageLoadingTask } from '@/composables/usePageLoading'
 import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
-import { NSpin, NAlert, NButton, NDataTable, NEmpty, NModal, NPopconfirm, NSwitch, NTabPane, NTabs, NTag, useMessage } from 'naive-ui'
+import { NSpin, NAlert, NButton, NDataTable, NEmpty, NModal, NPopconfirm, NSwitch, NTag, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import QRCode from 'qrcode'
 import {
   createLanAppAuthorization,
-  createCloudAppAuthorization,
   deleteAppConnection,
   fetchAppConnections,
   updateAppConnectionPush,
   type AppConnection,
   type AppConnectionAccessFailure,
-  type CloudAppAuthorizationResponse,
   type LanAppAuthorizationResponse,
 } from '@/api/studio/app-connections'
+import { fetchStudioVersionManifest, type StudioMobileRelease } from '@/api/studio/versions'
 import {
-  fetchAppRelayStatus,
-  updateAppRelayRoute,
-  type AppRelayRoute,
+  fetchAppAccessSettings,
+  updateAppAccessSettings,
+  type AppAccessRoute,
+  type AppAccessScheme,
+  type AppAccessSettings,
 } from '@/api/studio/app-relay'
-import { fetchStudioVersionManifest, type AppAccessMode, type StudioMobileRelease } from '@/api/studio/versions'
 import SocialMessagesView from '@/views/social-messages/SocialMessagesView.vue'
 
 type AppPanelView = 'list' | 'download' | 'messages'
@@ -67,23 +67,27 @@ const connections = ref<AppConnection[]>([])
 const accessFailure = ref<AppConnectionAccessFailure | null>(null)
 const dismissedAccessFailureAt = ref(readDismissedAccessFailureAt())
 const showScanModal = ref(false)
-const connectionTab = ref<'lan' | 'cloud'>('lan')
-const cloudRelayRoute = ref<AppRelayRoute>('official')
-const appAccessMode = ref<AppAccessMode | null>(null)
-const cloudRelayRouteLoading = ref(false)
-const authorizationLoading = ref<Record<'lan' | 'cloud', boolean>>({ lan: false, cloud: false })
+const authorizationLoading = ref<Record<'lan', boolean>>({ lan: false })
 const deletingConnectionId = ref<number | null>(null)
 const updatingPushIds = ref(new Set<number>())
 let pushPreferenceRevision = 0
 const lanAuthorization = ref<LanAppAuthorizationResponse | null>(null)
-const cloudAuthorization = ref<CloudAppAuthorizationResponse | null>(null)
-const qrCodeDataUrls = ref<Record<'lan' | 'cloud', string>>({ lan: '', cloud: '' })
+const qrCodeDataUrls = ref<Record<'lan', string>>({ lan: '' })
 type DownloadQrChannel = 'androidApk' | 'googlePlay' | 'apple'
 const downloadQrCodeDataUrls = ref<Record<DownloadQrChannel, string>>({
   androidApk: '',
   googlePlay: '',
   apple: '',
 })
+const access = ref<AppAccessSettings | null>(null)
+const accessSaving = ref<Record<AppAccessRoute, boolean>>({ lan: false, ddns: false })
+const ddnsHost = ref('')
+const ddnsPort = ref('')
+const ddnsScheme = ref<AppAccessScheme>('http')
+const ACCESS_ROUTE_OPTIONS: Array<{ value: AppAccessRoute; label: string }> = [
+  { value: 'lan', label: 'connections.app.accessRouteLan' },
+  { value: 'ddns', label: 'connections.app.accessRouteDdns' },
+]
 const currentTimestamp = ref(Math.floor(Date.now() / 1000))
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 let connectionPollTimer: ReturnType<typeof setInterval> | null = null
@@ -91,15 +95,10 @@ let scanConnectionVersions = new Map<string, number>()
 let connectionsRequestInFlight = false
 
 const CONNECTION_POLL_INTERVAL_MS = 3_000
-const APP_RELAY_ROUTE_OPTIONS = [
-  { value: 'official' as const, label: 'connections.app.officialRoute' },
-  { value: 'cloudflare' as const, label: 'connections.app.cloudflareRoute' },
-]
 
 const androidVersionLabel = computed(() => formatMobileVersion(mobileRelease.value.channels.androidApk.version))
 const googlePlayVersionLabel = computed(() => formatMobileVersion(mobileRelease.value.channels.googlePlay.version))
 const iosVersionLabel = computed(() => formatMobileVersion(mobileRelease.value.channels.apple.version))
-const appPurchaseEnabled = computed(() => appAccessMode.value === 'paid')
 const androidDownloadUrl = computed(() => {
   const channel = mobileRelease.value.channels.androidApk
   const selectedUrl = downloadSource.value === 'cloudflare' ? channel.cloudflareUrl : channel.githubUrl
@@ -130,10 +129,8 @@ const appleReleaseLabel = computed(() => {
 function formatMobileVersion(version: string): string {
   return version ? `v${version.replace(/^v/i, '')}` : ''
 }
-const activeAuthorization = computed(() => connectionTab.value === 'lan'
-  ? lanAuthorization.value
-  : cloudAuthorization.value)
-const activeQrCodeDataUrl = computed(() => qrCodeDataUrls.value[connectionTab.value])
+const activeAuthorization = computed(() => lanAuthorization.value)
+const activeQrCodeDataUrl = computed(() => qrCodeDataUrls.value.lan)
 const remainingSeconds = computed(() => Math.max(
   0,
   (activeAuthorization.value?.expires_at || 0) - currentTimestamp.value,
@@ -334,8 +331,7 @@ async function loadConnections(options: { silent?: boolean; detectScanConnection
     if (visibleFailure && visibleFailure.occurredAt > previousFailureAt && showScanModal.value) {
       showScanModal.value = false
       lanAuthorization.value = null
-      cloudAuthorization.value = null
-      qrCodeDataUrls.value = { lan: '', cloud: '' }
+      qrCodeDataUrls.value = { lan: '' }
     }
     if (options.detectScanConnection && showScanModal.value) {
       const connected = response.connections.some(connection => (
@@ -345,8 +341,7 @@ async function loadConnections(options: { silent?: boolean; detectScanConnection
       if (connected) {
         showScanModal.value = false
         lanAuthorization.value = null
-        cloudAuthorization.value = null
-        qrCodeDataUrls.value = { lan: '', cloud: '' }
+        qrCodeDataUrls.value = { lan: '' }
         message.success(t('connections.app.connectionDetected'))
       }
     }
@@ -389,13 +384,11 @@ function authorizationErrorMessage(error: any): string {
   return error?.message || t('connections.app.authorizationFailed')
 }
 
-async function generateAuthorization(type: 'lan' | 'cloud', refresh = false) {
+async function generateAuthorization(type: 'lan') {
   if (authorizationLoading.value[type]) return
   authorizationLoading.value = { ...authorizationLoading.value, [type]: true }
   try {
-    const response = type === 'lan'
-      ? await createLanAppAuthorization()
-      : await createCloudAppAuthorization(refresh, cloudRelayRoute.value)
+    const response = await createLanAppAuthorization()
     const dataUrl = await QRCode.toDataURL(response.qr_payload, {
       width: 320,
       margin: 4,
@@ -403,11 +396,7 @@ async function generateAuthorization(type: 'lan' | 'cloud', refresh = false) {
       color: { dark: '#111111', light: '#ffffff' },
     })
     currentTimestamp.value = Math.floor(Date.now() / 1000)
-    if (type === 'lan') lanAuthorization.value = response as LanAppAuthorizationResponse
-    else {
-      cloudAuthorization.value = response as CloudAppAuthorizationResponse
-      cloudRelayRoute.value = (response as CloudAppAuthorizationResponse).relay_route
-    }
+    lanAuthorization.value = response as LanAppAuthorizationResponse
     qrCodeDataUrls.value = { ...qrCodeDataUrls.value, [type]: dataUrl }
   } catch (error: any) {
     message.error(authorizationErrorMessage(error))
@@ -416,61 +405,80 @@ async function generateAuthorization(type: 'lan' | 'cloud', refresh = false) {
   }
 }
 
-async function loadCloudRelayRoute(): Promise<void> {
-  try {
-    const status = await fetchAppRelayStatus()
-    cloudRelayRoute.value = status.route || 'official'
-  } catch {
-    cloudRelayRoute.value = 'official'
-  }
-}
-
-async function selectCloudRelayRoute(route: AppRelayRoute): Promise<void> {
-  if (cloudRelayRouteLoading.value || route === cloudRelayRoute.value) return
-  cloudRelayRoute.value = route
-  cloudAuthorization.value = null
-  qrCodeDataUrls.value = { ...qrCodeDataUrls.value, cloud: '' }
-  cloudRelayRouteLoading.value = true
-  try {
-    const status = await updateAppRelayRoute(route)
-    cloudRelayRoute.value = status.route
-    message.success(t('connections.app.routeSwitched'))
-    if (showScanModal.value && connectionTab.value === 'cloud') {
-      await generateAuthorization('cloud')
-    }
-  } catch (error: any) {
-    message.error(error?.message || t('connections.app.routeSwitchFailed'))
-    await loadCloudRelayRoute()
-  } finally {
-    cloudRelayRouteLoading.value = false
-  }
-}
-
-function ensureCurrentAuthorization(type: 'lan' | 'cloud', verifyRelaySession = false): void {
-  const authorization = type === 'lan' ? lanAuthorization.value : cloudAuthorization.value
+function ensureCurrentAuthorization(type: 'lan'): void {
+  const authorization = lanAuthorization.value
   const now = Math.floor(Date.now() / 1000)
   currentTimestamp.value = now
-  if (type === 'cloud' && verifyRelaySession) {
-    cloudAuthorization.value = null
-    qrCodeDataUrls.value = { ...qrCodeDataUrls.value, cloud: '' }
-    void generateAuthorization('cloud')
-    return
-  }
   if (!authorization || authorization.expires_at <= now) {
     void generateAuthorization(type)
+  }
+}
+
+async function loadAppAccess() {
+  try {
+    const settings = await fetchAppAccessSettings()
+    access.value = settings
+    ddnsHost.value = settings.ddns.host || ''
+    ddnsPort.value = settings.ddns.port ? String(settings.ddns.port) : ''
+    ddnsScheme.value = settings.ddns.scheme || 'http'
+  } catch {
+    access.value = null
+  }
+}
+
+async function selectAccessRoute(route: AppAccessRoute) {
+  if (!access.value || accessSaving.value[route] || access.value.route === route) return
+  if (route === 'ddns' && !access.value.ddns.host) {
+    // Selecting DDNS opens the editor; the entry is stored once a host is saved.
+    access.value = { ...access.value, route: 'ddns' }
+    return
+  }
+  accessSaving.value = { ...accessSaving.value, [route]: true }
+  try {
+    access.value = await updateAppAccessSettings({ route })
+    message.success(t('connections.app.ddnsSaved'))
+  } catch (error: any) {
+    message.error(error?.message || t('connections.app.routeSwitchFailed'))
+  } finally {
+    accessSaving.value = { ...accessSaving.value, [route]: false }
+  }
+}
+
+async function saveDdnsEntry() {
+  const host = ddnsHost.value.trim()
+  if (!host) {
+    message.error(t('connections.app.ddnsHostRequired'))
+    return
+  }
+  accessSaving.value = { ...accessSaving.value, ddns: true }
+  try {
+    const port = Number(ddnsPort.value)
+    access.value = await updateAppAccessSettings({
+      route: 'ddns',
+      ddns: {
+        host,
+        port: Number.isInteger(port) && port > 0 ? port : undefined,
+        scheme: ddnsScheme.value,
+      },
+    })
+    ddnsHost.value = access.value.ddns.host
+    ddnsPort.value = String(access.value.ddns.port)
+    message.success(t('connections.app.ddnsSaved'))
+  } catch (error: any) {
+    message.error(error?.message || t('connections.app.routeSwitchFailed'))
+  } finally {
+    accessSaving.value = { ...accessSaving.value, ddns: false }
   }
 }
 
 async function loadMobileRelease() {
   try {
     const manifest = await fetchStudioVersionManifest()
-    appAccessMode.value = manifest.accessMode || null
     mobileRelease.value = manifest.mobile
     const android = manifest.mobile.channels.androidApk
     if (!android.cloudflareUrl && android.githubUrl) downloadSource.value = 'github'
     else if (!android.githubUrl && android.cloudflareUrl) downloadSource.value = 'cloudflare'
   } catch {
-    appAccessMode.value = null
     mobileRelease.value = DEFAULT_MOBILE_RELEASE
   }
 }
@@ -538,7 +546,6 @@ async function deleteConnection(connection: AppConnection) {
 }
 
 function openScanModal() {
-  connectionTab.value = 'lan'
   scanConnectionVersions = new Map(
     connections.value.map(connection => [connectionIdentity(connection), connection.updated_at]),
   )
@@ -563,10 +570,6 @@ watch(
   },
 )
 
-watch(connectionTab, (type) => {
-  ensureCurrentAuthorization(type, type === 'cloud')
-})
-
 watch(
   [androidDownloadUrl, googlePlayDownloadUrl, appleDownloadUrl],
   generateDownloadQrCodes,
@@ -576,7 +579,7 @@ const initializing = ref(true)
 usePageLoadingTask(() => initializing.value)
 
 onMounted(() => {
-  void Promise.allSettled([loadConnections(), loadCloudRelayRoute(), loadMobileRelease()])
+  void Promise.allSettled([loadConnections(), loadMobileRelease(), loadAppAccess()])
     .finally(() => { initializing.value = false })
   generateDownloadQrCodes()
   countdownTimer = setInterval(() => {
@@ -662,24 +665,47 @@ onUnmounted(() => {
     <template v-if="panelView === 'list'">
       <div class="cloud-route-setting" data-theme-surface="card">
         <div class="cloud-route-copy">
-          <strong>{{ t('connections.app.routeTitle') }}</strong>
-          <span>{{ t('connections.app.routeDescription') }}</span>
+          <strong>{{ t('connections.app.accessRouteTitle') }}</strong>
+          <span>{{ t('connections.app.accessRouteDescription') }}</span>
         </div>
-        <div class="cloud-route-options" role="radiogroup" :aria-label="t('connections.app.routeTitle')">
+        <div class="cloud-route-options" role="radiogroup" :aria-label="t('connections.app.accessRouteTitle')">
           <button
-            v-for="option in APP_RELAY_ROUTE_OPTIONS"
+            v-for="option in ACCESS_ROUTE_OPTIONS"
             :key="option.value"
             type="button"
             class="cloud-route-option"
-            :class="{ 'cloud-route-option--active': cloudRelayRoute === option.value }"
-            :disabled="cloudRelayRouteLoading"
-            :aria-checked="cloudRelayRoute === option.value"
+            :class="{ 'cloud-route-option--active': access?.route === option.value }"
+            :disabled="accessSaving[option.value]"
+            :aria-checked="access?.route === option.value"
             role="radio"
-            @click="selectCloudRelayRoute(option.value)"
+            @click="selectAccessRoute(option.value)"
           >
             <span>{{ t(option.label) }}</span>
           </button>
         </div>
+        <div v-if="access?.route === 'ddns'" class="access-ddns-form">
+          <label class="access-ddns-field access-ddns-field--scheme">
+            <span>{{ t('connections.app.ddnsScheme') }}</span>
+            <select v-model="ddnsScheme">
+              <option value="http">http</option>
+              <option value="https">https</option>
+            </select>
+          </label>
+          <label class="access-ddns-field">
+            <span>{{ t('connections.app.ddnsHost') }}</span>
+            <input v-model="ddnsHost" :placeholder="t('connections.app.ddnsHostPlaceholder')" />
+          </label>
+          <label class="access-ddns-field access-ddns-field--port">
+            <span>{{ t('connections.app.ddnsPort') }}</span>
+            <input v-model="ddnsPort" inputmode="numeric" placeholder="8648" />
+          </label>
+          <NButton size="small" type="primary" :loading="accessSaving.ddns" @click="saveDdnsEntry">
+            {{ t('connections.app.ddnsSave') }}
+          </NButton>
+        </div>
+        <p v-if="access" class="access-route-current">
+          {{ t('connections.app.currentEntry') }}: <code>{{ access.resolved_url }}</code>
+        </p>
       </div>
 
       <div class="app-connections-table">
@@ -712,19 +738,7 @@ onUnmounted(() => {
                 <h3>{{ t('connections.app.downloadTitle') }}</h3>
               </div>
             </div>
-            <p>{{ t(appPurchaseEnabled ? 'connections.app.downloadPaidDescription' : 'connections.app.downloadDescription') }}</p>
-            <NButton
-              v-if="appPurchaseEnabled"
-              class="app-download-purchase"
-              tag="a"
-              :href="APP_ACCESS_PURCHASE_URL"
-              target="_blank"
-              rel="noopener noreferrer"
-              size="small"
-              type="primary"
-            >
-              {{ t('connections.app.purchaseAccess') }}
-            </NButton>
+            <p>{{ t('connections.app.downloadDescription') }}</p>
             <div class="app-download-meta">
               <span>APK {{ androidVersionLabel }}</span>
               <span>Google Play {{ googlePlayVersionLabel }}</span>
@@ -899,108 +913,43 @@ onUnmounted(() => {
     :title="t('connections.app.scanModalTitle')"
     :bordered="false"
   >
-    <NTabs v-model:value="connectionTab" type="line" animated>
-      <NTabPane name="lan" :tab="t('connections.app.lanConnection')">
-        <div class="connection-pane">
-          <NSpin v-if="authorizationLoading.lan && !lanAuthorization" size="small" />
+    <div class="connection-pane">
+      <NSpin v-if="authorizationLoading.lan && !lanAuthorization" size="small" />
 
-          <template v-else-if="lanAuthorization">
-            <div class="connection-qr" :class="{ 'connection-qr--expired': authorizationExpired }">
-              <img :src="activeQrCodeDataUrl" :alt="t('connections.app.scanModalTitle')">
-              <div v-if="authorizationExpired" class="connection-qr-expired">
-                {{ t('connections.app.authorizationExpired') }}
-              </div>
-            </div>
-
-            <div class="connection-meta">
-              <div class="connection-countdown" :class="{ expired: authorizationExpired }">
-                {{ authorizationExpired
-                  ? t('connections.app.authorizationExpired')
-                  : t('connections.app.remainingTime', { time: remainingTime }) }}
-              </div>
-              <NButton
-                class="refresh-qr-button"
-                size="small"
-                quaternary
-                :loading="authorizationLoading.lan"
-                @click="generateAuthorization('lan')"
-              >
-                <template #icon>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-                    <path d="M20 6v5h-5" />
-                    <path d="M4 18v-5h5" />
-                    <path d="M6.1 9a7 7 0 0 1 11.6-2.6L20 9" />
-                    <path d="M17.9 15a7 7 0 0 1-11.6 2.6L4 15" />
-                  </svg>
-                </template>
-                {{ t('connections.app.refreshQr') }}
-              </NButton>
-            </div>
-          </template>
-        </div>
-      </NTabPane>
-
-      <NTabPane name="cloud" :tab="t('connections.app.cloudConnection')">
-        <div class="connection-pane">
-          <div class="cloud-route-setting cloud-route-setting--qr" data-theme-surface="card">
-            <div class="cloud-route-copy">
-              <strong>{{ t('connections.app.routeTitle') }}</strong>
-              <span>{{ t('connections.app.qrRouteDescription') }}</span>
-            </div>
-            <div class="cloud-route-options" role="radiogroup" :aria-label="t('connections.app.routeTitle')">
-              <button
-                v-for="option in APP_RELAY_ROUTE_OPTIONS"
-                :key="option.value"
-                type="button"
-                class="cloud-route-option"
-                :class="{ 'cloud-route-option--active': cloudRelayRoute === option.value }"
-                :disabled="cloudRelayRouteLoading || authorizationLoading.cloud"
-                :aria-checked="cloudRelayRoute === option.value"
-                role="radio"
-                @click="selectCloudRelayRoute(option.value)"
-              >
-                <span>{{ t(option.label) }}</span>
-              </button>
-            </div>
+      <template v-else-if="lanAuthorization">
+        <div class="connection-qr" :class="{ 'connection-qr--expired': authorizationExpired }">
+          <img :src="activeQrCodeDataUrl" :alt="t('connections.app.scanModalTitle')">
+          <div v-if="authorizationExpired" class="connection-qr-expired">
+            {{ t('connections.app.authorizationExpired') }}
           </div>
-          <NSpin v-if="authorizationLoading.cloud && !cloudAuthorization" size="small" />
-
-          <template v-else-if="cloudAuthorization">
-            <div class="connection-qr" :class="{ 'connection-qr--expired': authorizationExpired }">
-              <img :src="activeQrCodeDataUrl" :alt="t('connections.app.scanModalTitle')">
-              <div v-if="authorizationExpired" class="connection-qr-expired">
-                {{ t('connections.app.authorizationExpired') }}
-              </div>
-            </div>
-
-            <div class="connection-meta">
-              <div class="connection-countdown" :class="{ expired: authorizationExpired }">
-                {{ authorizationExpired
-                  ? t('connections.app.authorizationExpired')
-                  : t('connections.app.remainingTime', { time: remainingTime }) }}
-              </div>
-              <NButton
-                class="refresh-qr-button"
-                size="small"
-                quaternary
-                :loading="authorizationLoading.cloud"
-                @click="generateAuthorization('cloud', true)"
-              >
-                <template #icon>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-                    <path d="M20 6v5h-5" />
-                    <path d="M4 18v-5h5" />
-                    <path d="M6.1 9a7 7 0 0 1 11.6-2.6L20 9" />
-                    <path d="M17.9 15a7 7 0 0 1-11.6 2.6L4 15" />
-                  </svg>
-                </template>
-                {{ t('connections.app.refreshQr') }}
-              </NButton>
-            </div>
-          </template>
         </div>
-      </NTabPane>
-    </NTabs>
+
+        <div class="connection-meta">
+          <div class="connection-countdown" :class="{ expired: authorizationExpired }">
+            {{ authorizationExpired
+              ? t('connections.app.authorizationExpired')
+              : t('connections.app.remainingTime', { time: remainingTime }) }}
+          </div>
+          <NButton
+            class="refresh-qr-button"
+            size="small"
+            quaternary
+            :loading="authorizationLoading.lan"
+            @click="generateAuthorization('lan')"
+          >
+            <template #icon>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <path d="M20 6v5h-5" />
+                <path d="M4 18v-5h5" />
+                <path d="M6.1 9a7 7 0 0 1 11.6-2.6L20 9" />
+                <path d="M17.9 15a7 7 0 0 1-11.6 2.6L4 15" />
+              </svg>
+            </template>
+            {{ t('connections.app.refreshQr') }}
+          </NButton>
+        </div>
+      </template>
+    </div>
   </NModal>
 </template>
 
@@ -1013,6 +962,61 @@ onUnmounted(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.access-ddns-form {
+  display: flex;
+  align-items: flex-end;
+  gap: calc(10px * var(--spacing-scale, 1));
+  flex-wrap: wrap;
+}
+
+.access-ddns-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: $text-secondary;
+
+  select {
+    min-width: 92px;
+    padding: 6px 10px;
+    border: var(--border-width, 1px) solid $border-light;
+    border-radius: var(--radius-component, 6px);
+    background: transparent;
+    color: $text-primary;
+    font-size: 13px;
+  }
+
+  &--scheme select {
+    min-width: 92px;
+  }
+
+  input {
+    min-width: 180px;
+    padding: 6px 10px;
+    border: var(--border-width, 1px) solid $border-light;
+    border-radius: var(--radius-component, 6px);
+    background: transparent;
+    color: $text-primary;
+    font-size: 13px;
+  }
+
+  &--port input {
+    min-width: 84px;
+    width: 84px;
+  }
+}
+
+.access-route-current {
+  margin: 0;
+  font-size: 12px;
+  color: $text-secondary;
+  word-break: break-all;
+
+  code {
+    color: $text-primary;
+  }
 }
 
 .cloud-route-setting {

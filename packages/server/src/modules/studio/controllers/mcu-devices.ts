@@ -1,6 +1,7 @@
 import type { Context } from 'koa'
 import { config } from '../public/config'
-import { getLanEndpointKind } from '../services/network/lan-discovery'
+import { getLanBackendUrlForRequest, getLanEndpointKind } from '../services/network/lan-discovery'
+import { appAccessDdnsUrl, getAppAccessSettings } from '../services/app-relay/access-route'
 import { getPublicSystemInfo } from '../public/system-info'
 import {
   getGlobalAgentServer,
@@ -12,12 +13,31 @@ import { createMcuDevice, deleteMcuDevice, getMcuDevice, listMcuDevices, updateM
 
 export async function mcuBackendInfoController(ctx: Context) {
   ctx.set('Access-Control-Allow-Origin', '*')
+  const remoteAddress = String(ctx.req?.socket?.remoteAddress || ctx.ip || '')
+  const forwardedProto = String(typeof ctx.get === 'function' ? ctx.get('x-forwarded-proto') : '').split(',')[0]?.trim().toLowerCase()
+  const protocol = forwardedProto === 'https' || ctx.protocol === 'https' ? 'https' : 'http'
+  const host = String(ctx.host || (typeof ctx.get === 'function' ? ctx.get('host') : '') || '').trim()
+  const requestOrigin = host ? `${protocol}://${host}` : ''
+  // The App probes this endpoint to learn both entries; the selected one is the
+  // address to use for pairing, the other stays available for switching.
+  const access = await getAppAccessSettings()
+  // Always advertise the real local address here. Requests that arrive through a
+  // DDNS/reverse proxy carry a public Host, which must not become the LAN entry.
+  const lanUrl = getLanBackendUrlForRequest(remoteAddress, '', config.port)
+  const ddnsUrl = appAccessDdnsUrl(access.ddns, requestOrigin)
   ctx.body = {
     ...await getPublicSystemInfo(),
     http_port: config.port,
     endpoint_kind: getLanEndpointKind(config.port),
     relay_url: config.remoteRelay.url,
     app_relay: { protocol: 'socket.io', namespace: '/app-relay', direct: true },
+    lan_url: lanUrl,
+    ddns_url: ddnsUrl,
+    app_access: {
+      route: access.route,
+      ddns: access.ddns,
+      resolved_url: access.route === 'ddns' && ddnsUrl ? ddnsUrl : lanUrl,
+    },
   }
 }
 
